@@ -1,0 +1,113 @@
+name: Render paralel Warung Part 3
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  TOTAL_FRAME: "2790"
+jobs:
+  bagian:
+    name: Bagian ${{ matrix.bagian }} frame ${{ matrix.rentang }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { bagian: 1, rentang: "0-697" }
+          - { bagian: 2, rentang: "698-1394" }
+          - { bagian: 3, rentang: "1395-2091" }
+          - { bagian: 4, rentang: "2092-2789" }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ekstrak paket
+        run: unzip -q -o render-warung-part3-paket.zip && ls -la
+      - name: Pasang Chrome dan ffmpeg
+        run: |
+          set -eux
+          if ! command -v google-chrome >/dev/null 2>&1; then
+            wget -q https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -O /tmp/chrome.deb
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq /tmp/chrome.deb
+          fi
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ffmpeg
+          fi
+          node --version; google-chrome --version; nproc
+      - name: Render bagian ${{ matrix.bagian }}
+        env:
+          CHROME: /usr/bin/google-chrome
+          ANGLE: swiftshader
+        run: |
+          set -o pipefail
+          date -u +"Mulai bagian ${{ matrix.bagian }}: %Y-%m-%d %H:%M:%S UTC"
+          node render.mjs --rentang ${{ matrix.rentang }} --jendela 4
+          date -u +"Selesai bagian ${{ matrix.bagian }}: %Y-%m-%d %H:%M:%S UTC"
+          ls frame | wc -l
+      - name: Verifikasi frame rentang ini lengkap
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          awal, akhir = map(int, "${{ matrix.rentang }}".split("-"))
+          ada = {int(n[:-4]) for n in os.listdir("frame") if n.endswith(".jpg")}
+          kurang = [f for f in range(awal, akhir + 1) if f not in ada]
+          lebih = sorted(f for f in ada if not awal <= f <= akhir)
+          print(f"rentang {awal}-{akhir}: {len(ada)} frame, kurang {len(kurang)}, lebih {len(lebih)}")
+          if kurang or lebih:
+              print("kurang:", kurang[:20], "lebih:", lebih[:20]); sys.exit(1)
+          PY
+      - name: Upload frame bagian ${{ matrix.bagian }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: frame-bagian-${{ matrix.bagian }}
+          path: frame/*.jpg
+          if-no-files-found: error
+          retention-days: 14
+  gabung:
+    name: Gabung frame jadi video final
+    needs: bagian
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ekstrak paket (audio + film.json)
+        run: unzip -q -o render-warung-part3-paket.zip audio.m4a film.json && ls -lh audio.m4a film.json
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: frame-bagian-*
+          path: frame-semua
+          merge-multiple: true
+      - name: Verifikasi 2790 frame lengkap urut
+        run: |
+          set -e
+          ls frame-semua | wc -l
+          python3 - <<'PY'
+          import json, os, sys
+          total = int(os.environ["TOTAL_FRAME"])
+          film_total = json.load(open("film.json"))["total"]
+          if film_total != total:
+              print(f"TOTAL_FRAME workflow ({total}) != film.json total ({film_total})"); sys.exit(1)
+          files = sorted(os.listdir("frame-semua"))
+          expect = [f"{i:04d}.jpg" for i in range(total)]
+          if files != expect:
+              miss = [f for f in expect if f not in files]
+              extra = [f for f in files if f not in expect]
+              print("GAGAL verifikasi. hilang:", miss[:20], "lebih:", extra[:20], "total:", len(files))
+              sys.exit(1)
+          print("OK: 2790 frame lengkap 0000-2789 tanpa celah/duplikat")
+          PY
+      - name: Gabung FFmpeg 1080x1920 30fps + audio
+        run: |
+          set -eux
+          if ! command -v ffmpeg >/dev/null 2>&1; then sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg; fi
+          mkdir -p output
+          ffmpeg -y -framerate 30 -i frame-semua/%04d.jpg -i audio.m4a -c:v libx264 -pix_fmt yuv420p -r 30 -c:a copy -shortest output/warung-part3-paralel-1080x1920.mp4
+          ffprobe -v error -show_entries format=duration,size -show_entries stream=codec_name,width,height,r_frame_rate -of default=noprint_wrappers=1 output/warung-part3-paralel-1080x1920.mp4
+      - name: Upload video final paralel
+        uses: actions/upload-artifact@v4
+        with:
+          name: video-warung-part3-paralel-1080x1920
+          path: output/*.mp4
+          if-no-files-found: error
+          retention-days: 14
